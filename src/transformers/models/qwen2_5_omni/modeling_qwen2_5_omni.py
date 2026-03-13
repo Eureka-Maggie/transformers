@@ -242,7 +242,7 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
 
-        # --- (2) 遍历 Batch 中的每个样本 (与原始代码结构一致) ---
+        # --- (2) 遍历 Batch 中的每个样本  ---
         for i, full_input_ids_unmasked_item in enumerate(input_ids):
             current_attention_mask_item = attention_mask[i]
             input_tokens = full_input_ids_unmasked_item[current_attention_mask_item == 1]
@@ -251,7 +251,7 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
                 mrope_position_deltas.append(1 - len(full_input_ids_unmasked_item))
                 continue
 
-            # --- (3) 向量化识别所有段落边界 (核心优化点) ---
+            # --- (3) 向量化识别所有段落边界  ---
             is_vb = (input_tokens == vision_bos_id)
             is_ab = (input_tokens == audio_bos_id)
             is_im_start = (input_tokens == im_start_id)
@@ -389,15 +389,11 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
                 continue
 
             final_llm_positions_for_item = torch.cat(llm_pos_ids_list, dim=1)
-            #print("记录一次rope")
 
             num_unmasked_tokens = (current_attention_mask_item == 1).sum().item()
             if final_llm_positions_for_item.shape[1] != num_unmasked_tokens:
-                print("rope咋又长度不一致了")
                 final_llm_positions_for_item = final_llm_positions_for_item[:, :num_unmasked_tokens]
-            # path = "/mnt/bn/mllm-data-lf/projects/LLaMA-Factory/check_rope_new/output.txt"
-            # with open(path, "w") as f:
-            #     f.write(" ".join(map(str, final_llm_positions_for_item.squeeze().tolist())))
+
             item_position_ids = torch.zeros(3, full_input_ids_unmasked_item.shape[0], dtype=torch.long, device=input_ids.device)
             item_position_ids[:, current_attention_mask_item == 1] = final_llm_positions_for_item.to(item_position_ids.device)
             final_position_ids_for_batch[:, i, :] = item_position_ids
@@ -3111,20 +3107,19 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
                     inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
                     embeds_to_talker = embeds_to_talker.masked_scatter(video_mask, torch.zeros_like(video_embeds))
                     #end_video_time = time.time()
-                    #print("处理一个chunk中的长度为 ",video_embeds.shape," 的video需要:",end_video_time-start_video_time,"秒")
                 if attention_mask is not None:  
                     attention_mask = attention_mask.to(inputs_embeds.device)
         #print("attention_mask:",attention_mask,"position_ids:",position_ids)
         outputs = self.model(
-            attention_mask=attention_mask, #从头到现在的(1961)
-            position_ids=position_ids, #新要处理的 shape[3,1,113]
-            past_key_values=past_key_values, #从头到现在这个token的(1961)
-            inputs_embeds=inputs_embeds, #[1,1,3584]
+            attention_mask=attention_mask, 
+            position_ids=position_ids, 
+            past_key_values=past_key_values, 
+            inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
-            cache_position=cache_position, #tensor([   0,    1,    2,  ..., 1943, 1944, 1945], device='cuda:0')，传入的是新的要处理的部分的([1960])
+            cache_position=cache_position, 
         )
 
         hidden_states = outputs[0]
@@ -3139,33 +3134,13 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             lm_loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.get_text_config().vocab_size
             )
-            print("lm_head_loss:[",lm_loss.item(),"]")
-            # alpha = 0.3  # 151665 的权重，越小越“降权”
-            # ignore_index = -100
-            # shift_logits = logits[..., :-1, :].contiguous()
-            # shift_labels = labels[..., 1:].contiguous()
-            # vocab_size=self.config.get_text_config().vocab_size
-            # class_w = torch.ones(vocab_size, device=shift_logits.device, dtype=torch.float32)
-            # class_w[151665] = alpha
-            # loss_fct = nn.CrossEntropyLoss(weight=class_w, ignore_index=-100, reduction="mean")
-            # lm_loss = loss_fct(
-            #     shift_logits.view(-1, vocab_size).float(),  # 用 float 计算更稳（尤其混合精度）
-            #     shift_labels.view(-1),
-            # )
 
         else:
-            #print("000000")
             lm_loss = hidden_states[:, :1, :1].sum() * 0.0 #(logits * 0.0).sum()
         loss = lm_loss
         # ====== Gate 分支：只在训练/提供了锚点时计算 ======
         gate_loss = None
-        # def _get_gate_modules(module):
-        #     base = module
-        #     # 某些环境下会有 get_base_model；这里保险做法是直接用自身
-        #     gate_head = getattr(base, "gate_head", None)
-        #     gate_mixer = getattr(base, "gate_mixer", None)
-        #     layer_ids = getattr(base, "gate_layer_ids", [-4, -3, -2, -1])
-        #     return gate_head, gate_mixer, layer_ids
+
         if need_gate:
             #gate_head, gate_mixer, layer_ids = _get_gate_modules(self)
 
@@ -3223,41 +3198,22 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
                     pos_mask = (target == 1) & valid
                     neg_mask = (target == 0) & valid
 
-                    ##### narration 新增
-                    # K = 10
-                    # num_pos = int(pos_mask.sum(dim=1).max().item()) if pos_mask.any() else 0
-                    # scores = gate_logits.detach()
-                    # neg_scores = scores.masked_fill(~neg_mask, float("-inf"))
-                    # # 计算全批次里「某样本的负例最多有多少个」
-                    # max_neg = int(neg_mask.sum(dim=1).max().item()) if neg_mask.any() else 0
-                    # k_eff = min(num_pos, max_neg) if max_neg > 0 else 0
-
-                    # sel_neg_mask = torch.zeros_like(neg_mask)
-                    # if k_eff > 0:
-                    #     # 注意：topk 的 k 必须 ≤ M；这里用固定 k_eff，然后每行里被 -inf 屏蔽
-                    #     topk_idx = torch.topk(neg_scores, k=k_eff, dim=1).indices  # [B, k_eff]
-                    #     sel_neg_mask.scatter_(1, topk_idx, True)
-                    #     sel_neg_mask &= neg_mask
-                    
-                    # loss_mask = valid & (pos_mask | sel_neg_mask)  # [B, M]
-                    # num_sel = loss_mask.sum()
-
-                    print(
-                        "pos/neg count:",
-                        pos_mask.sum().item(),",",
-                        neg_mask.sum().item(),
-                        "p_pos_mean:", p[pos_mask].mean().item() if pos_mask.any() else None,
-                        "p_neg_mean:", p[neg_mask].mean().item() if neg_mask.any() else None,
-                    )
+                    # print(
+                    #     "pos/neg count:",
+                    #     pos_mask.sum().item(),",",
+                    #     neg_mask.sum().item(),
+                    #     "p_pos_mean:", p[pos_mask].mean().item() if pos_mask.any() else None,
+                    #     "p_neg_mean:", p[neg_mask].mean().item() if neg_mask.any() else None,
+                    # )
                     # pos = (target * valid).sum()
                     # neg = ((1 - target) * valid).sum()
                     print("p_pos:",p[pos_mask])
                     print("p_neg:",p[neg_mask])
                     ####pos_weight = (neg / (pos + 1e-6)).clamp(min=1.0).to(gate_logits.device)
-                    pos_weight = torch.tensor(3.0, device=gate_logits.device) #对于proactive是5
+                    pos_weight = torch.tensor(3.0, device=gate_logits.device)
 
                 bce = F.binary_cross_entropy_with_logits(
-                    gate_logits.float(),  # 计算用 fp32 更稳
+                    gate_logits.float(),  
                     target.float(),
                     reduction="none",
                     pos_weight=pos_weight
@@ -3371,7 +3327,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         if cache_position is not None and cache_position[0] != 0 and len(cache_position) == 1:
             model_inputs["pixel_values"] = None
             model_inputs["pixel_values_videos"] = None
-        #截下来的新的model_inputs['cache_position'].shape/model_inputs['position_ids'].shape(1,123)/model_inputs['input_ids'].shape->torch.Size([123])  model_inputs['attention_mask'].shape->torch.Size([1, 2531])从头
+
         return model_inputs
 
     def _update_model_kwargs_for_generation(
