@@ -25,13 +25,13 @@ import operator
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
-
+import time
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn import ConvTranspose1d, Parameter
-
+import inspect
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache, SlidingWindowCache, StaticCache
 from ...generation import GenerationMixin
@@ -60,7 +60,6 @@ from .configuration_qwen2_5_omni import (
     Qwen2_5OmniVisionEncoderConfig,
 )
 
-
 if is_flash_attn_2_available():
     from flash_attn.flash_attn_interface import flash_attn_varlen_func as flash_attn_varlen_func
     from flash_attn.layers.rotary import apply_rotary_emb
@@ -68,12 +67,11 @@ else:
     flash_attn_varlen_func = None
     apply_rotary_emb = None
 
-
 if is_flash_attn_2_available():
     from ...modeling_flash_attention_utils import _flash_attention_forward
 else:
     flash_attn_varlen_func = None
-
+import time
 
 logger = logging.get_logger(__name__)
 
@@ -177,15 +175,17 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
         t_index: List[int],
         grid_hs: List[int],
         grid_ws: List[int],
+        device: torch.device
     ):
         llm_pos_ids_list = []
         llm_grid_h = grid_hs[vision_idx] // spatial_merge_size
         llm_grid_w = grid_ws[vision_idx] // spatial_merge_size
-        h_index = torch.arange(llm_grid_h).view(1, -1, 1).expand(len(t_index), -1, llm_grid_w).flatten()
-        w_index = torch.arange(llm_grid_w).view(1, 1, -1).expand(len(t_index), llm_grid_h, -1).flatten()
+        h_index = torch.arange(llm_grid_h,device=device).view(1, -1, 1).expand(len(t_index), -1, llm_grid_w).flatten()
+        w_index = torch.arange(llm_grid_w,device=device).view(1, 1, -1).expand(len(t_index), llm_grid_h, -1).flatten()
         t_index = torch.Tensor(t_index).view(-1, 1).expand(-1, llm_grid_h * llm_grid_w).flatten().long()
+        #print(t_index.device,h_index.device,w_index.device)
         _llm_pos_ids = torch.stack([t_index, h_index, w_index])
-        llm_pos_ids_list.append(_llm_pos_ids + start_idx)  # + 1 ) # 12.09 by malinhan
+        llm_pos_ids_list.append(_llm_pos_ids + int(start_idx))  # + 1 ) # 12.09 
         llm_pos_ids = torch.cat(llm_pos_ids_list, dim=1)
         return llm_pos_ids
 
@@ -202,7 +202,252 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
             yield (start_idx, llm_pos_ids.shape[1])
 
         return list(_iter())
+    
+    def get_interleaved_rope_index( ##### this
+        self,
+        input_ids: Optional[torch.LongTensor] = None,
+        image_grid_thw: Optional[torch.LongTensor] = None,
+        video_grid_thw: Optional[torch.LongTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        use_audio_in_video: bool = False,
+        audio_seqlens: Optional[torch.LongTensor] = None,
+        second_per_grids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
 
+        start_time = time.time()
+
+        spatial_merge_size = self.spatial_merge_size
+        image_token_id = self.config.image_token_index
+        video_token_id = self.config.video_token_index
+        audio_token_id = self.config.audio_token_index
+        vision_bos_id = self.config.vision_start_token_id
+        audio_bos_id = self.config.audio_start_token_id
+        vision_eos_id = self.config.vision_end_token_id
+        audio_eos_id = self.config.audio_end_token_id
+        position_id_per_seconds = self.config.position_id_per_seconds
+        seconds_per_chunk = 1
+        t_ntoken_per_interleave_chunk = int(position_id_per_seconds * 1.0)
+        im_start_id = self.config.bos_token_id
+        im_end_id = self.config.eos_token_id
+
+        final_position_ids_for_batch = torch.zeros(
+            3,
+            input_ids.shape[0],
+            input_ids.shape[1],
+            dtype=input_ids.dtype,
+            device=input_ids.device,
+        )
+        mrope_position_deltas = []
+
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+
+        # --- (2) 遍历 Batch 中的每个样本 (与原始代码结构一致) ---
+        for i, full_input_ids_unmasked_item in enumerate(input_ids):
+            current_attention_mask_item = attention_mask[i]
+            input_tokens = full_input_ids_unmasked_item[current_attention_mask_item == 1]
+            
+            if input_tokens.numel() == 0:
+                mrope_position_deltas.append(1 - len(full_input_ids_unmasked_item))
+                continue
+
+            # --- (3) 向量化识别所有段落边界 (核心优化点) ---
+            is_vb = (input_tokens == vision_bos_id)
+            is_ab = (input_tokens == audio_bos_id)
+            is_im_start = (input_tokens == im_start_id)
+            #is_im_end = (input_tokens == im_end_id)
+            
+            # 模态块的起始标记是 <VB> 紧跟着 <AB>
+            is_modality_start = (is_vb & torch.roll(is_ab, shifts=-1, dims=0))
+            if is_modality_start.shape[0] > 0:
+                is_modality_start[-1] = False # torch.roll 会循环，修复最后一个元素
+            
+            # 将所有特殊段落的起始点和结束点收集起来定义边界
+            modality_start_indices = is_modality_start.nonzero(as_tuple=True)[0]
+            im_start_indices = is_im_start.nonzero(as_tuple=True)[0]
+
+            # 合并所有段落起点并排序，创建处理计划
+            segment_start_indices = torch.cat([modality_start_indices, im_start_indices])
+            segment_start_indices, _ = torch.sort(segment_start_indices)
+
+            # --- (4) 按段落顺序处理，但段落逻辑与原始代码完全一致 ---
+            llm_pos_ids_list: List[torch.Tensor] = []
+            current_max_pos_id = -1
+            current_cursor = 0
+
+            for seg_start_idx in segment_start_indices:
+                # Part A: 处理上一个段落到当前特殊段落之间的“纯文本”
+                num_text_tokens = seg_start_idx - current_cursor
+                if num_text_tokens > 0:
+                    text_rope_st_idx = current_max_pos_id + 1
+                    text_positions = torch.arange(
+                        text_rope_st_idx, text_rope_st_idx + num_text_tokens,
+                        device=input_ids.device
+                    ).view(1, -1).expand(3, -1)
+                    llm_pos_ids_list.append(text_positions)
+                    current_max_pos_id += num_text_tokens
+                
+                # Part B: 处理当前特殊段落
+                token_at_seg_start = input_tokens[seg_start_idx]
+
+                # Case 1: 处理一个多模态块 <VB><AB>...<AE><VE>
+                if token_at_seg_start == vision_bos_id:
+                    # 这部分逻辑与你的原始代码块完全对应
+                    # BOS tokens
+                    bos_rope_val = current_max_pos_id + 1
+                    bos_pos_tensor = torch.tensor([bos_rope_val] * 3, device=input_ids.device).view(3, 1)
+                    llm_pos_ids_list.extend([bos_pos_tensor, bos_pos_tensor]) # For <VB> and <AB>
+                    current_max_pos_id = bos_rope_val
+                    
+                    # V/A Data
+                    data_rope_st_idx = current_max_pos_id + 1
+                    ##print("video_grid_thw:",video_grid_thw[i])
+                    num_v_tokens_1s = (video_grid_thw[i, 1] * video_grid_thw[i, 2]) // (spatial_merge_size**2)
+                    num_a_tokens_1s = position_id_per_seconds
+                    
+                    _grid_t_1s = 1
+                    _t_index_1s = (torch.arange(_grid_t_1s) * seconds_per_chunk * position_id_per_seconds).long().to(input_ids.device)
+                    
+                    video_llm_pos_ids_1s_data = self.get_llm_pos_ids_for_vision(
+                        data_rope_st_idx, i, spatial_merge_size, _t_index_1s,
+                        video_grid_thw[:, 1], video_grid_thw[:, 2], device=input_ids.device
+                    )
+                    audio_llm_pos_ids_1s_data = torch.arange(
+                        data_rope_st_idx, data_rope_st_idx + num_a_tokens_1s,
+                        device=input_ids.device
+                    ).view(1, -1).expand(3, -1)
+                    
+                    video_chunk_indices = self.get_chunked_index(video_llm_pos_ids_1s_data, t_ntoken_per_interleave_chunk, data_rope_st_idx)
+                    audio_chunk_indices = self.get_chunked_index(audio_llm_pos_ids_1s_data, t_ntoken_per_interleave_chunk, data_rope_st_idx)
+
+                    max_data_pos = current_max_pos_id
+                    for j_interleave in range(max(len(video_chunk_indices), len(audio_chunk_indices))):
+                        if j_interleave < len(video_chunk_indices):
+                            v_slice = video_llm_pos_ids_1s_data[:, video_chunk_indices[j_interleave][0]:video_chunk_indices[j_interleave][1]]
+                            llm_pos_ids_list.append(v_slice)
+                            max_data_pos = max(max_data_pos, v_slice.max().item())
+                        if j_interleave < len(audio_chunk_indices):
+                            a_slice = audio_llm_pos_ids_1s_data[:, audio_chunk_indices[j_interleave][0]:audio_chunk_indices[j_interleave][1]]
+                            llm_pos_ids_list.append(a_slice)
+                            max_data_pos = max(max_data_pos, a_slice.max().item())
+                    current_max_pos_id = max_data_pos
+
+                    # # EOS tokens <ab><vb>
+                    eos_rope_val = current_max_pos_id + 1
+                    eos_pos_tensor = torch.tensor([eos_rope_val] * 3, device=input_ids.device).view(3, 1)
+                    llm_pos_ids_list.extend([eos_pos_tensor, eos_pos_tensor]) # For <AE> and <VE>
+                    current_max_pos_id = eos_rope_val
+
+                    # # \n token
+                    # newline_rope_val = current_max_pos_id + 1
+                    # newline_pos_tensor = torch.tensor([newline_rope_val] * 3, device=input_ids.device).view(3, 1)
+                    # llm_pos_ids_list.append(newline_pos_tensor)
+                    # current_max_pos_id = newline_rope_val
+                    
+                    # 更新光标位置，跳过整个模态块
+                    # <VB><AB> + V_data + A_data + <AE><VE>
+                    current_cursor = seg_start_idx + 2 + num_v_tokens_1s + num_a_tokens_1s + 2
+                
+                # Case 2: 处理一个决策开始说话对话 <|im_start|>...<|im_end|>
+                elif token_at_seg_start == im_start_id:
+                    # 这部分逻辑与你的原始代码块完全对应
+                    # 寻找这个对话轮次的结束点
+                    try:
+                        # 从 <im_start> 之后开始查找im_end和vision_bos(train)
+                        end_idx = min((input_tokens[seg_start_idx + 1:] == im_end_id).nonzero(as_tuple=True)[0][0] + seg_start_idx + 1,(input_tokens[seg_start_idx + 1:] == vision_bos_id).nonzero(as_tuple=True)[0][0]+ seg_start_idx)
+                    except IndexError: 
+                        try: # 找不到 im_end
+                            end_idx = (input_tokens[seg_start_idx + 1:] == vision_bos_id).nonzero(as_tuple=True)[0][0]+ seg_start_idx
+                        except IndexError:
+                            end_idx = len(input_tokens)-1
+                    
+                    num_turn_tokens = (end_idx+1) - seg_start_idx
+                    
+                    turn_rope_st_idx = current_max_pos_id + 1
+                    turn_positions = torch.arange(
+                        turn_rope_st_idx, turn_rope_st_idx + num_turn_tokens,
+                        device=input_ids.device
+                    ).view(1, -1).expand(3, -1)
+                    
+                    llm_pos_ids_list.append(turn_positions)
+                    current_max_pos_id += num_turn_tokens
+                    current_cursor = end_idx + 1
+
+            # --- (5) 处理最后一个段落到序列末尾的剩余文本 ---
+            remaining_len = len(input_tokens) - current_cursor
+            if remaining_len > 0:
+                text_rope_st_idx = current_max_pos_id + 1
+                text_positions = torch.arange(
+                    text_rope_st_idx, text_rope_st_idx + remaining_len,
+                    device=input_ids.device
+                ).view(1, -1).expand(3, -1)
+                llm_pos_ids_list.append(text_positions)
+
+            # --- (6) 拼接、填充和计算 mrope_delta (与原始代码一致) ---
+            if not llm_pos_ids_list:
+                mrope_position_deltas.append(1 - len(full_input_ids_unmasked_item))
+                continue
+
+            final_llm_positions_for_item = torch.cat(llm_pos_ids_list, dim=1)
+            #print("记录一次rope")
+
+            num_unmasked_tokens = (current_attention_mask_item == 1).sum().item()
+            if final_llm_positions_for_item.shape[1] != num_unmasked_tokens:
+                print("rope咋又长度不一致了")
+                final_llm_positions_for_item = final_llm_positions_for_item[:, :num_unmasked_tokens]
+            # path = "/mnt/bn/mllm-data-lf/projects/LLaMA-Factory/check_rope_new/output.txt"
+            # with open(path, "w") as f:
+            #     f.write(" ".join(map(str, final_llm_positions_for_item.squeeze().tolist())))
+            item_position_ids = torch.zeros(3, full_input_ids_unmasked_item.shape[0], dtype=torch.long, device=input_ids.device)
+            item_position_ids[:, current_attention_mask_item == 1] = final_llm_positions_for_item.to(item_position_ids.device)
+            final_position_ids_for_batch[:, i, :] = item_position_ids
+            
+            mrope_delta = final_llm_positions_for_item.max().item() + 1 - len(full_input_ids_unmasked_item)
+            mrope_position_deltas.append(mrope_delta)
+        
+        final_mrope_deltas_tensor = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
+        #end_time = time.time()
+        #print(f"get_rope_index_vectorized time: {end_time - start_time:.6f}s")
+        #print("rope_deltas:",final_mrope_deltas_tensor,", next_start_pos:", final_llm_positions_for_item.max().item() + 1)
+        #print("final_position_ids_for_batch",final_position_ids_for_batch[0][:25])
+        return final_position_ids_for_batch, final_mrope_deltas_tensor
+
+    def get_llm_pos_ids_for_vision(
+        self,
+        start_idx: int,
+        vision_idx: int,
+        spatial_merge_size: int,
+        t_index: List[int],
+        grid_hs: List[int],
+        grid_ws: List[int],
+        device: torch.device
+    ):
+        llm_pos_ids_list = []
+        llm_grid_h = grid_hs[vision_idx] // spatial_merge_size
+        llm_grid_w = grid_ws[vision_idx] // spatial_merge_size
+        h_index = torch.arange(llm_grid_h,device=device).view(1, -1, 1).expand(len(t_index), -1, llm_grid_w).flatten()
+        w_index = torch.arange(llm_grid_w,device=device).view(1, 1, -1).expand(len(t_index), llm_grid_h, -1).flatten()
+        t_index = torch.Tensor(t_index).view(-1, 1).expand(-1, llm_grid_h * llm_grid_w).flatten().long()
+        #print(t_index.device,h_index.device,w_index.device)
+        _llm_pos_ids = torch.stack([t_index, h_index, w_index])
+        llm_pos_ids_list.append(_llm_pos_ids + int(start_idx))  # + 1 ) # 12.09 
+        llm_pos_ids = torch.cat(llm_pos_ids_list, dim=1)
+        return llm_pos_ids
+
+    def get_chunked_index(self, llm_pos_ids, t_ntoken_per_chunk, st_idx):
+        def _iter():
+            i, start_idx = 0, 0  # skip bos token
+            current_chunk = 1
+            while i < llm_pos_ids.shape[1]:  # skip eos token
+                if llm_pos_ids[0][i] - st_idx >= current_chunk * t_ntoken_per_chunk:
+                    yield (start_idx, i)
+                    start_idx = i
+                    current_chunk += 1
+                i += 1
+            yield (start_idx, llm_pos_ids.shape[1])
+
+        return list(_iter())
+        
     def get_rope_index(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -270,6 +515,7 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
             position_ids (`torch.LongTensor` of shape `(3, batch_size, sequence_length)`)
             mrope_position_deltas (`torch.Tensor` of shape `(batch_size)`)
         """
+        print("in_get_rope_index")
         spatial_merge_size = self.spatial_merge_size
         image_token_id = self.config.image_token_index
         video_token_id = self.config.video_token_index
@@ -432,7 +678,7 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
                             torch.arange(grid_t) * second_per_grids[video_idx].cpu().float() * position_id_per_seconds
                         ).long()
                         video_llm_pos_ids = self.get_llm_pos_ids_for_vision(
-                            st_idx, video_idx, spatial_merge_size, t_index, grid_hs, grid_ws
+                            st_idx, video_idx, spatial_merge_size, t_index, grid_hs, grid_ws, device = input_ids.device
                         )
 
                         t_ntoken_per_chunk = int(position_id_per_seconds * seconds_per_chunk)
@@ -528,6 +774,8 @@ class Qwen2_5OmniThinkerCausalLMOutputWithPast(ModelOutput):
     """
 
     loss: Optional[torch.FloatTensor] = None
+    # generation_loss: Optional[torch.FloatTensor] = None
+    # decision_loss: Optional[torch.FloatTensor] = None
     logits: Optional[torch.FloatTensor] = None
     past_key_values: Optional[List[torch.FloatTensor]] = None
     hidden_states: Optional[Tuple[torch.FloatTensor]] = None
@@ -1507,10 +1755,11 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
         Returns:
             `torch.Tensor`: hidden_states.
         """
-        hidden_states = self.patch_embed(hidden_states)
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
+        hidden_states = self.patch_embed(hidden_states) #[60144,1280]
 
-        window_index, cu_window_seqlens = self.get_window_index(grid_thw)
+        rotary_pos_emb = self.rot_pos_emb(grid_thw) ### t,h,w，其中t是多少不重要
+
+        window_index, cu_window_seqlens = self.get_window_index(grid_thw) ### t,h,w，其中t是多少不重要
         cu_window_seqlens = torch.tensor(
             cu_window_seqlens,
             device=hidden_states.device,
@@ -1608,6 +1857,7 @@ class Qwen2_5OmniRotaryEmbedding(nn.Module):
 
         # Core RoPE block. In contrast to other models, Qwen2_5Omni has different position ids for the grids
         # So we expand the inv_freq to shape (3, ...)
+        #print("ROPE_position_ids:",position_ids[:,:,-150:])
         inv_freq_expanded = self.inv_freq[None, None, :, None].float().expand(3, position_ids.shape[1], -1, 1)
         position_ids_expanded = position_ids[:, :, None, :].float()  # shape (3, bs, 1, positions)
         # Force float32 (see https://github.com/huggingface/transformers/pull/29285)
@@ -1741,11 +1991,16 @@ class Qwen2_5OmniAttention(nn.Module):
         query_states = query_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
         key_states = key_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
         value_states = value_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
+        #print("q:",query_states.shape)
+        #print("k:",key_states.shape)
+        #print("v:",value_states.shape)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_multimodal_rotary_pos_emb(
             query_states, key_states, cos, sin, self.rope_scaling["mrope_section"]
         )
+        #print("q_rope:",query_states.shape)
+        #print("k_rope:",key_states.shape)
 
         if past_key_value is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}  # Specific to RoPE models
@@ -1756,7 +2011,7 @@ class Qwen2_5OmniAttention(nn.Module):
         value_states = repeat_kv(value_states, self.num_key_value_groups)
 
         attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
-
+        #print('attn_weight:',attn_weights.shape,"attention_mask:",attention_mask.shape)
         if attention_mask is not None:  # no matter the length, we just slice it
             causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
             attn_weights = attn_weights + causal_mask
@@ -1893,9 +2148,9 @@ class Qwen2_5OmniFlashAttention2(Qwen2_5OmniAttention):
             sliding_window = None
 
         attn_output = _flash_attention_forward(
-            query_states,
-            key_states,
-            value_states,
+            query_states, #torch.Size([1, 52, 28, 128])
+            key_states, #torch.Size([1, 139, 28, 128])
+            value_states, #torch.Size([1, 139, 28, 128])
             attention_mask,
             q_len,
             dropout=dropout_rate,
@@ -2156,6 +2411,14 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModel):
         return_dict: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
     ) -> Union[Tuple, BaseModelOutputWithPast]:
+        # caller_frame_info = inspect.stack()[1]
+        # caller_function_name = caller_frame_info.function  # 获取函数名
+        # caller_filename = caller_frame_info.filename      # 获取文件名
+        # caller_lineno = caller_frame_info.lineno          # 获取行号
+        # print(f"你好，我是 '{inspect.currentframe().f_code.co_name}' 函数。")
+        # print(f"调用我的函数是: '{caller_function_name}'")
+        # print(f"它位于文件: '{caller_filename}' 的第 {caller_lineno} 行。")
+
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -2181,17 +2444,27 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        #print("cache_position:",cache_position)
+
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
-
+        
+        if position_ids is not None:
+            max_pos = position_ids.max().item()
+        #print("position_ids:",position_ids)
         # the hard coded `3` is for temporal, height and width.
         if position_ids is None:
             position_ids = cache_position.view(1, 1, -1).expand(3, inputs_embeds.shape[0], -1)
         elif position_ids.dim() == 2:
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
+        # elif position_ids.shape[-1] != cache_position.shape[-1]:
+        #     max_pos += 1
+        #     new_pos = torch.tensor(max_pos).to(position_ids.device).view(1, 1, -1).expand(3, inputs_embeds.shape[0], -1)
+        #     position_ids = new_pos
+        #     print("newly_generated_position_ids:",position_ids)
 
         causal_mask = self._update_causal_mask(
             attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
@@ -2224,6 +2497,7 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModel):
                     position_embeddings,
                 )
             else:
+                #print("1111:",position_ids)
                 layer_outputs = decoder_layer(
                     hidden_states,
                     attention_mask=causal_mask,
@@ -2501,6 +2775,105 @@ QWEN2_5OMNITHINKER_INPUTS_DOCSTRING = r"""
             Whether or not to return a [`~utils.ModelOutput`] instead of a plain tuple.
 """
 
+########
+class FocalLoss(nn.Module):
+    def __init__(self, gamma=2.0, weight=None, reduction='mean', ignore_index=-100):
+        super(FocalLoss, self).__init__()
+        self.gamma = gamma
+        self.weight = weight #alpha
+        self.reduction = reduction
+        self.ignore_index = ignore_index
+
+    def forward(self, inputs, targets):
+        ce_weight = self.weight
+        # 1. 使用 F.cross_entropy 计算原始的、未经缩减的交叉熵损失 (-log(pt))
+        # 这一步已经高效地处理了 log_softmax, nll_loss, 和 ignore_index
+        ce_loss = F.cross_entropy(
+            inputs.float(), 
+            targets, 
+            weight=ce_weight,
+            ignore_index=self.ignore_index,
+            reduction='none'
+        )
+
+        # 2. 从交叉熵损失中获取概率 pt = exp(-ce_loss)
+        pt = torch.exp(-ce_loss)
+
+        # 3. 计算最终的 Focal Loss
+        # (1-pt)^gamma * ce_loss
+        focal_loss = (1 - pt) ** self.gamma * ce_loss
+
+        # 4. 应用 reduction
+        if self.reduction in ['mean','sum']:
+            mask = targets != self.ignore_index
+            valid_focal_loss = focal_loss[mask]
+            if self.reduction == 'mean':
+                return valid_focal_loss.mean()
+            else: #self.reduction == 'sum':
+                return valid_focal_loss.sum()
+        else:
+            return focal_loss
+            
+        # inputs_float = inputs.float()
+        # log_p = F.log_softmax(inputs_float, dim=-1)
+        # mask = (targets != -100)
+        # filtered_targets = targets[mask]
+        # filtered_log_p = log_p[mask]
+        # log_pt = filtered_log_p.gather(1, filtered_targets.unsqueeze(1)).squeeze(1)
+        # pt = log_pt.exp()
+        # #focal_loss = -1 * (1 - pt) ** self.gamma * log_pt
+        # epsilon = 1e-8
+        # modulating_factor = (1 - pt).clamp(min=epsilon) ** self.gamma
+        # focal_loss = -1 * modulating_factor * log_pt
+        # #print("focal_loss:",focal_loss," pt:",pt," log_pt:",log_pt)
+        # if self.reduction == 'mean':
+        #     return focal_loss.mean()
+        # elif self.reduction == 'sum':
+        #     return focal_loss.sum()
+        # else:
+        #     return focal_loss
+#######
+class BCEFocalLoss(nn.Module):
+    def __init__(self, gamma=2.0, reduction='mean'):
+        super().__init__()
+        self.gamma = gamma
+        self.reduction = reduction
+
+    def forward(self, logits, targets, pos_weight=None):
+        """
+        logits: [N]
+        targets: [N]
+        pos_weight: [N] or scalar
+        """
+        # Binary Cross Entropy with logits
+        bce_loss = F.binary_cross_entropy_with_logits(
+            logits, targets, pos_weight=pos_weight, reduction='none'
+        )
+
+        # focal 部分
+        probs = torch.sigmoid(logits)
+        pt = probs * targets + (1 - probs) * (1 - targets)
+        focal_factor = (1 - pt) ** self.gamma
+
+        loss = focal_factor * bce_loss
+
+        if self.reduction == 'mean':
+            return loss.mean()
+        elif self.reduction == 'sum':
+            return loss.sum()
+        else:
+            return loss
+
+class GateMixer(nn.Module):
+    """标量混合若干层 hidden state 的权重模块（用于说话决策 gate）."""
+    def __init__(self, K: int):
+        super().__init__()
+        # 初始化为 0 → softmax 后是均匀分布
+        self.logits = nn.Parameter(torch.zeros(K))
+
+    def weights(self):
+        return torch.softmax(self.logits, dim=0)
+
 
 @add_start_docstrings(
     """The Qwen2.5OmniThinker model which consists of a audio backbone and a language model.""",
@@ -2527,7 +2900,32 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.pad_token_id = self.config.pad_token_id if self.config.pad_token_id is not None else -1
         self.spatial_merge_size = config.vision_config.spatial_merge_size
+
+        #### gate相关
+        self.gate_layer_ids = getattr(config, "gate_layer_ids", [-4, -3, -2, -1]) #[-4, -3, -2, -1]
+        hidden_size = config.text_config.hidden_size
+        K = len(self.gate_layer_ids)
+        # 这两个模块会被一起保存/加载：state_dict 里是 "gate_head.*" / "gate_mixer.*"
+        self.gate_head = nn.Linear(hidden_size, 1, bias=True)
+        self.gate_mixer = GateMixer(K)
+
+        # proactive的mlp head
+        # 2) proactive head：2 层 MLP，用于“是否满足主动条件”的判断
+        # 可以从 config 里给一个隐藏维度，否则默认 hidden_size // 4
+        gate_hidden_dim = getattr(config, "gate_hidden_dim", hidden_size // 4)
+        self.gate_head_pro_fc1 = nn.Linear(hidden_size, gate_hidden_dim)
+        self.gate_head_pro_act = nn.GELU()
+        self.gate_head_pro_fc2 = nn.Linear(gate_hidden_dim, 1)
+
         self.post_init()
+        #self.end_weight = getattr(config, 'weight', 0.1)
+        # self.focal_loss_gamma = getattr(config, 'gamma_weight', None)
+        # self.im_end_loss_weight = getattr(config, 'eos_weight', None)
+        self.im_end_token_id = config.eos_token_id #151645
+        # self.fp_penalty = 3.0          # alpha, 错误发言(FP)的惩罚系数(不该说话的时候说话)
+        # self.fn_penalty = 3.0          # beta, 错过发言(FN)的惩罚系数（该说话的时候不说话）
+        # self.timing_gate_lambda = 0.5  # lambda, 平衡gated loss 和内容损失的权重
+        #self.lambda_decision = getattr(config, 'lambda_decision', 1.0)
 
     @add_start_docstrings_to_model_forward(QWEN2_5OMNITHINKER_INPUTS_DOCSTRING)
     @replace_return_docstrings(
@@ -2556,6 +2954,11 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         use_audio_in_video: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
         video_second_per_grid: Optional[torch.LongTensor] = None,
+        streaming = False,
+        anchor_idx: Optional[torch.LongTensor] = None,   # [B, M]
+        gate_label: Optional[torch.FloatTensor] = None,  # [B, M]
+        gate_mask: Optional[torch.BoolTensor] = None,    # [B, M]
+        gate_loss_weight: Optional[float] = None,
     ) -> Union[Tuple, Qwen2_5OmniThinkerCausalLMOutputWithPast]:
         r"""
         Args:
@@ -2603,6 +3006,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
+        ##### gate
+        need_gate = (anchor_idx is not None) and (gate_label is not None) and (gate_mask is not None)
+        #need_gate = False
+        if need_gate:
+            output_hidden_states = True
+        ######
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         if feature_attention_mask is not None:
@@ -2613,15 +3022,29 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         if attention_mask is not None and position_ids is None:
             if cache_position is None or (cache_position is not None and cache_position[0] == 0):
                 delta0 = (1 - attention_mask).sum(dim=-1).unsqueeze(1)
-                position_ids, rope_deltas = self.get_rope_index(
-                    input_ids,
-                    image_grid_thw,
-                    video_grid_thw,
-                    attention_mask,
-                    use_audio_in_video,
-                    audio_feature_lengths,
-                    video_second_per_grid,
-                )
+                if streaming:
+                    print("streaming_rope")
+                    position_ids, rope_deltas = self.get_interleaved_rope_index(
+                        input_ids,
+                        image_grid_thw,
+                        video_grid_thw,
+                        attention_mask,
+                        use_audio_in_video,
+                        audio_feature_lengths,
+                        video_second_per_grid,
+                    )
+                else:
+                    print("thinker_get_rope_index")
+                    position_ids, rope_deltas = self.get_interleaved_rope_index(
+                        input_ids,
+                        image_grid_thw,
+                        video_grid_thw,
+                        attention_mask,
+                        use_audio_in_video,
+                        audio_feature_lengths,
+                        video_second_per_grid,
+                    )
+
                 rope_deltas = rope_deltas - delta0
 
             else:
@@ -2642,9 +3065,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             # 2. Merge text , audios , image and video
             if input_ids.shape[1] != 1:
                 if input_features is not None:
+                    #start_audio_time = time.time()
+                    #print("input_features.shape:",input_features.shape)
                     audio_feat_lengths, audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
                         audio_feature_lengths if audio_feature_lengths is not None else feature_attention_mask.sum(-1)
                     )
+                    #print("audio_feat_lengths",audio_feat_lengths,"audio_output_lengths", audio_output_lengths)
                     feature_lens = (
                         audio_feature_lengths if audio_feature_lengths is not None else feature_attention_mask.sum(-1)
                     )
@@ -2654,13 +3080,17 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
                         aftercnn_lens=audio_feat_lengths,
                     )
                     audio_features = audio_outputs.last_hidden_state
+                    #print("audio_features.shape:",audio_features.shape)
                     if audio_features.shape[0] != sum(audio_output_lengths.tolist()):
                         raise ValueError("length of audio_features should match audio_output_lengths")
                     audio_mask = (input_ids == self.config.audio_token_index).unsqueeze(-1).expand_as(inputs_embeds)
                     audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
+                    #print(audio_mask)
+                    #print('audio_mask:',audio_mask.shape,'audio_features:',audio_features.shape)
                     inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
                     embeds_to_talker = embeds_to_talker.masked_scatter(audio_mask, torch.zeros_like(audio_features))
-
+                    #end_audio_time = time.time()
+                    #print("处理一个chunk中的长度为",audio_features.shape,"的audio需要",end_audio_time-start_audio_time,"秒")
                 if pixel_values is not None:
                     pixel_values = pixel_values.type(self.visual.get_dtype())
                     image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
@@ -2670,47 +3100,181 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
                     embeds_to_talker = embeds_to_talker.masked_scatter(image_mask, torch.zeros_like(image_embeds))
 
                 if pixel_values_videos is not None:
+                    #start_video_time = time.time()
                     pixel_values_videos = pixel_values_videos.type(self.visual.get_dtype())
-                    video_embeds = self.visual(pixel_values_videos, grid_thw=video_grid_thw)
+                    #print("pixel_values_videos:", pixel_values_videos.shape, pixel_values_videos.dtype)
+                    video_embeds = self.visual(pixel_values_videos, grid_thw=video_grid_thw) 
                     video_mask = (input_ids == self.config.video_token_index).unsqueeze(-1).expand_as(inputs_embeds)
                     video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+                    #print("video_mask.sum():", video_mask.sum().item())
+                    #print("video_embeds.numel():", video_embeds.numel())
                     inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
                     embeds_to_talker = embeds_to_talker.masked_scatter(video_mask, torch.zeros_like(video_embeds))
-
-                if attention_mask is not None:
+                    #end_video_time = time.time()
+                    #print("处理一个chunk中的长度为 ",video_embeds.shape," 的video需要:",end_video_time-start_video_time,"秒")
+                if attention_mask is not None:  
                     attention_mask = attention_mask.to(inputs_embeds.device)
-
+        #print("attention_mask:",attention_mask,"position_ids:",position_ids)
         outputs = self.model(
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask, #从头到现在的(1961)
+            position_ids=position_ids, #新要处理的 shape[3,1,113]
+            past_key_values=past_key_values, #从头到现在这个token的(1961)
+            inputs_embeds=inputs_embeds, #[1,1,3584]
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
-            cache_position=cache_position,
+            cache_position=cache_position, #tensor([   0,    1,    2,  ..., 1943, 1944, 1945], device='cuda:0')，传入的是新的要处理的部分的([1960])
         )
 
         hidden_states = outputs[0]
         logits = self.lm_head(hidden_states)
 
         loss = None
-        if labels is not None:
-            logits = logits.float()
-            # Shift so that tokens < n predict n
-            if attention_mask is not None:
-                shift_attention_mask = attention_mask[..., 1:]
-                shift_logits = logits[..., :-1, :][shift_attention_mask.to(logits.device) != 0].contiguous()
-                shift_labels = labels[..., 1:][shift_attention_mask.to(labels.device) != 0].contiguous()
-            else:
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = labels[..., 1:].contiguous()
-            # Flatten the tokens
-            loss_fct = nn.CrossEntropyLoss()
-            loss = loss_fct(
-                shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1).to(shift_logits.device)
+        IGNORE = getattr(self.config, "ignore_index", -100)
+        if labels is not None and (labels != IGNORE).any():
+            # gate-only 阶段：我们在数据侧已经把所有位置都置成 IGNORE_INDEX（比如 -100），
+            # 这种情况下就不需要算 LM loss 了。
+            # SFT 阶段：labels 中一定会有非 IGNORE_INDEX 的位置，这里会正常进入 LM loss 分支。
+            lm_loss = self.loss_function(
+                logits=logits, labels=labels, vocab_size=self.config.get_text_config().vocab_size
             )
+            print("lm_head_loss:[",lm_loss.item(),"]")
+            # alpha = 0.3  # 151665 的权重，越小越“降权”
+            # ignore_index = -100
+            # shift_logits = logits[..., :-1, :].contiguous()
+            # shift_labels = labels[..., 1:].contiguous()
+            # vocab_size=self.config.get_text_config().vocab_size
+            # class_w = torch.ones(vocab_size, device=shift_logits.device, dtype=torch.float32)
+            # class_w[151665] = alpha
+            # loss_fct = nn.CrossEntropyLoss(weight=class_w, ignore_index=-100, reduction="mean")
+            # lm_loss = loss_fct(
+            #     shift_logits.view(-1, vocab_size).float(),  # 用 float 计算更稳（尤其混合精度）
+            #     shift_labels.view(-1),
+            # )
+
+        else:
+            #print("000000")
+            lm_loss = hidden_states[:, :1, :1].sum() * 0.0 #(logits * 0.0).sum()
+        loss = lm_loss
+        # ====== Gate 分支：只在训练/提供了锚点时计算 ======
+        gate_loss = None
+        # def _get_gate_modules(module):
+        #     base = module
+        #     # 某些环境下会有 get_base_model；这里保险做法是直接用自身
+        #     gate_head = getattr(base, "gate_head", None)
+        #     gate_mixer = getattr(base, "gate_mixer", None)
+        #     layer_ids = getattr(base, "gate_layer_ids", [-4, -3, -2, -1])
+        #     return gate_head, gate_mixer, layer_ids
+        if need_gate:
+            #gate_head, gate_mixer, layer_ids = _get_gate_modules(self)
+
+            #if (gate_head is not None) and (gate_mixer is not None) and (outputs.hidden_states is not None):
+            if outputs.hidden_states is not None:
+                hs_all = outputs.hidden_states  # tuple: len = n_layers + 1 (含embedding层)
+                # 规范化 layer 索引（允许负数）
+                L = len(hs_all)  # 总层数（含 embed 层）
+                idxs = []
+                for lid in [-1]: #self.gate_layer_ids
+                    lid = lid if lid >= 0 else L + lid
+                    lid = int(max(0, min(L - 1, lid)))
+                    idxs.append(lid)
+
+                mix_w = self.gate_mixer.weights()  # [K] softmax 后的权重
+                B, T, H = hs_all[-1].shape #[2,1200,3584]
+                anchor_idx = anchor_idx.to(hs_all[-1].device)
+                gate_label = gate_label.to(hs_all[-1].device)
+                gate_mask = gate_mask.to(hs_all[-1].device)
+
+                # 防越界（右 pad 情形），如果以后切左 pad，需要额外加偏移
+                safe_idx = anchor_idx.clamp(min=0, max=T - 1)   # [B, M]
+                idx = safe_idx.unsqueeze(-1).expand(-1, -1, H)  # [B, M, H]
+
+                # scalar-mix 取锚点隐状态
+                anchors = []
+                #h_mix = 0.0
+                for w, lid in zip(mix_w, idxs):
+                    h_l = hs_all[lid]                    # [B, T, H]
+                    h_anchor = torch.gather(h_l, 1, idx)  # [B, M, H]
+                    anchors.append(h_anchor)
+                    #h_mix = h_mix + w * h_anchor
+
+                # （阶段一可选）阻断主干梯度，先把 gate 训稳定
+                #h_mix = h_mix.detach()
+                stack = torch.stack(anchors, dim=0)            # [K, B, M, H]
+                mix_w = self.gate_mixer.weights()              # [K]
+                mix_w = mix_w.view(-1, 1, 1, 1)                # [K,1,1,1]
+                #让梯度流向 mix_w/logits
+                h_mix = (mix_w * stack).sum(dim=0)             # [B, M, H]
+
+                ################ turn-taking
+                # 过 gate head，得到说话概率的 logits
+                #gate_logits = self.gate_head(h_mix).squeeze(-1)  # [B, M]
+
+                ################ proactive
+                gate_logits = self.gate_head_pro_fc2(self.gate_head_pro_act(self.gate_head_pro_fc1(h_mix))).squeeze(-1)   # [B, M]
+
+                target = gate_label.to(gate_logits.dtype)
+                valid  = gate_mask.to(torch.bool)
+
+                # 类别不均衡：动态 pos_weight
+                with torch.no_grad():
+                    p = torch.sigmoid(gate_logits)
+                    pos_mask = (target == 1) & valid
+                    neg_mask = (target == 0) & valid
+
+                    ##### narration 新增
+                    # K = 10
+                    # num_pos = int(pos_mask.sum(dim=1).max().item()) if pos_mask.any() else 0
+                    # scores = gate_logits.detach()
+                    # neg_scores = scores.masked_fill(~neg_mask, float("-inf"))
+                    # # 计算全批次里「某样本的负例最多有多少个」
+                    # max_neg = int(neg_mask.sum(dim=1).max().item()) if neg_mask.any() else 0
+                    # k_eff = min(num_pos, max_neg) if max_neg > 0 else 0
+
+                    # sel_neg_mask = torch.zeros_like(neg_mask)
+                    # if k_eff > 0:
+                    #     # 注意：topk 的 k 必须 ≤ M；这里用固定 k_eff，然后每行里被 -inf 屏蔽
+                    #     topk_idx = torch.topk(neg_scores, k=k_eff, dim=1).indices  # [B, k_eff]
+                    #     sel_neg_mask.scatter_(1, topk_idx, True)
+                    #     sel_neg_mask &= neg_mask
+                    
+                    # loss_mask = valid & (pos_mask | sel_neg_mask)  # [B, M]
+                    # num_sel = loss_mask.sum()
+
+                    print(
+                        "pos/neg count:",
+                        pos_mask.sum().item(),",",
+                        neg_mask.sum().item(),
+                        "p_pos_mean:", p[pos_mask].mean().item() if pos_mask.any() else None,
+                        "p_neg_mean:", p[neg_mask].mean().item() if neg_mask.any() else None,
+                    )
+                    # pos = (target * valid).sum()
+                    # neg = ((1 - target) * valid).sum()
+                    print("p_pos:",p[pos_mask])
+                    print("p_neg:",p[neg_mask])
+                    ####pos_weight = (neg / (pos + 1e-6)).clamp(min=1.0).to(gate_logits.device)
+                    pos_weight = torch.tensor(3.0, device=gate_logits.device) #对于proactive是5
+
+                bce = F.binary_cross_entropy_with_logits(
+                    gate_logits.float(),  # 计算用 fp32 更稳
+                    target.float(),
+                    reduction="none",
+                    pos_weight=pos_weight
+                )  # [B, M]
+
+                if valid.any(): #
+                    gate_loss = bce.masked_select(valid).mean() ### proactive
+                    #gate_loss = (bce * loss_mask.float()).sum() / num_sel.float() #### narration
+                else:
+                    print("not valid gate_loss")
+                    gate_loss = (gate_logits * 0.0).sum()
+                print("gate_loss:",gate_loss)
+
+                # 合并损失
+                w = gate_loss_weight if gate_loss_weight is not None else getattr(self.config, "gate_loss_weight", 1.0)
+                #loss = (loss if loss is not None else gate_loss.new_zeros(())) + w * gate_loss        
+                loss = lm_loss + w * gate_loss        
 
         if not return_dict:
             output = (logits,) + ((embeds_to_talker, outputs[0])) + outputs[1:]
@@ -2718,6 +3282,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
 
         return Qwen2_5OmniThinkerCausalLMOutputWithPast(
             loss=loss,
+            # generation_loss = generation_loss,
+            # decision_loss = decision_loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
             hidden_states=(embeds_to_talker, outputs.hidden_states),
@@ -2725,6 +3291,44 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             attention_mask=attention_mask,
             rope_deltas=rope_deltas,
         )
+    
+    def replace_pattern_vectorized(self,shift_labels: torch.Tensor) -> torch.Tensor:
+        """
+        向量化地将跟在 -100 后面的 [151645, 198] 序列替换为 -100。
+        """
+        # 检查张量长度是否足够
+        if len(shift_labels) < 3:
+            return shift_labels
+
+        # 定义模式
+        val1 = 151645
+        val2 = 198
+        pad_val = -100
+
+        # 1. 创建三个布尔掩码，通过切片使它们对齐
+        # cond1: 当前位置 i 是否为 -100
+        # cond2: 下一个位置 i+1 是否为 151645
+        # cond3: 再下一个位置 i+2 是否为 198
+        cond1 = (shift_labels[:-2] == pad_val)
+        cond2 = (shift_labels[1:-1] == val1)
+        cond3 = (shift_labels[2:] == val2)
+
+        # 2. 将三个条件合并，找到所有模式的起始索引 i
+        # torch.where 会返回满足条件的索引元组
+        pattern_start_indices = torch.where(cond1 & cond2 & cond3)[0]
+
+        # 3. 如果找到了匹配的模式
+        if pattern_start_indices.numel() > 0:
+            # 计算需要被替换掉的两个元素的索引
+            indices_to_replace_1 = pattern_start_indices + 1
+            indices_to_replace_2 = pattern_start_indices + 2
+            
+            # 将两组索引合并
+            all_indices_to_replace = torch.cat([indices_to_replace_1, indices_to_replace_2])
+            
+            # 4. 使用高级索引一次性将所有目标位置的值更新为 -100
+            shift_labels[all_indices_to_replace] = pad_val
+        return shift_labels
 
     def prepare_inputs_for_generation(
         self,
@@ -2749,13 +3353,13 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             input_ids,
             past_key_values=past_key_values,
             attention_mask=attention_mask,
-            inputs_embeds=inputs_embeds,
-            cache_position=cache_position,
-            position_ids=position_ids,
-            use_cache=use_cache,
-            pixel_values=pixel_values,
+            inputs_embeds=inputs_embeds, #None
+            cache_position=cache_position, #tensor([191])
+            position_ids=position_ids, # None
+            use_cache=use_cache, 
+            pixel_values=pixel_values, #None
             pixel_values_videos=pixel_values_videos,
-            image_grid_thw=image_grid_thw,
+            image_grid_thw=image_grid_thw, #None
             video_grid_thw=video_grid_thw,
             input_features=input_features,
             feature_attention_mask=feature_attention_mask,
@@ -2764,10 +3368,10 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             **kwargs,
         )
 
-        if cache_position[0] != 0:
+        if cache_position is not None and cache_position[0] != 0 and len(cache_position) == 1:
             model_inputs["pixel_values"] = None
             model_inputs["pixel_values_videos"] = None
-
+        #截下来的新的model_inputs['cache_position'].shape/model_inputs['position_ids'].shape(1,123)/model_inputs['input_ids'].shape->torch.Size([123])  model_inputs['attention_mask'].shape->torch.Size([1, 2531])从头
         return model_inputs
 
     def _update_model_kwargs_for_generation(
@@ -2906,13 +3510,13 @@ class Qwen2_5OmniTalkerModel(Qwen2_5OmniPreTrainedModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-
+        #print("cache_position:",cache_position)
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
-
+        #print("cache_position:",cache_position)
         # the hard coded `3` is for temporal, height and width.
         if position_ids is None:
             position_ids = cache_position.view(1, 1, -1).expand(3, inputs_embeds.shape[0], -1)
@@ -4713,6 +5317,7 @@ class Qwen2_5OmniModel(Qwen2_5OmniPreTrainedModel):
         talker_temperature: float = 0.9,
         talker_eos_token_id: list[int] = [8292, 8294],
         talker_repetition_penalty: float = 1.05,
+        mode: str = "train",
         **kwargs,
     ):
         r"""
@@ -4751,6 +5356,7 @@ class Qwen2_5OmniModel(Qwen2_5OmniPreTrainedModel):
         shared_kwargs = {"use_audio_in_video": use_audio_in_video}
         thinker_kwargs = {
             "max_new_tokens": thinker_max_new_tokens,
+            #"rope_deltas" : kwargs['rope_deltas']
         }
         talker_kwargs = {
             "max_new_tokens": talker_max_new_tokens,
@@ -4796,6 +5402,9 @@ class Qwen2_5OmniModel(Qwen2_5OmniPreTrainedModel):
             **thinker_kwargs,
         )
         if not (return_audio and self.has_talker):
+            if mode == "infer":
+                return thinker_result
+            print(thinker_result['past_key_values'][0][0].shape)
             return thinker_result.sequences
 
         # 2. Generate speech tokens from talker module
